@@ -25,6 +25,7 @@
 
 ## 文件从哪里看
 
+- [当前实验报告](code/reports/CURRENT_EXPERIMENT_REPORT.md)：主实验、Qwen 纯音频对照和 Talking Turns 的结果汇总。
 - [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md)：完整目录和当前/历史边界。
 - [data/README.md](data/README.md)：原始数据、单条输入、标签和 16/60 会话范围。
 - [code/README.md](code/README.md)：每个当前脚本的职责和命令。
