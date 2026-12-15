@@ -13,6 +13,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -149,7 +150,11 @@ def load_balanced_ids(path: Path) -> dict[str, set[str]]:
     ]
     result = {task: set() for task in TASKS}
     for row in chosen:
-        result[str(row["task"])].add(str(row["sample_id"]))
+        task = str(row["task"])
+        sample_id = str(row["sample_id"])
+        if sample_id in result[task]:
+            raise ValueError(f"duplicate sample in {task} balanced subset: {sample_id}")
+        result[task].add(sample_id)
     return result
 
 
@@ -161,7 +166,6 @@ def preflight_audit(
     checkpoint: Path,
     config: Path,
     balanced_ids: dict[str, set[str]],
-    output_path: Path,
 ) -> dict[str, Any]:
     ids = [str(row["sample_id"]) for row in records]
     reference_ids = [str(row["sample_id"]) for row in references]
@@ -184,9 +188,9 @@ def preflight_audit(
         boundary = float(row["prediction_boundary_in_conversation_s"])
         start = float(row["audio_window_start_s"])
         end = float(row["audio_window_end_s"])
-        if abs(end - boundary) > 1e-6:
+        if not math.isfinite(boundary) or not math.isclose(end, boundary, rel_tol=0, abs_tol=1e-6):
             bad_boundaries.append(str(row["sample_id"]))
-        if abs((end - start) - 30.0) > 1e-5:
+        if not math.isclose(end - start, 30.0, rel_tol=0, abs_tol=1e-5):
             bad_durations.append(str(row["sample_id"]))
     if bad_boundaries or bad_durations:
         raise ValueError(
@@ -208,8 +212,13 @@ def preflight_audit(
         raise ValueError(f"test set is missing labels: {sorted(missing_labels)}")
     if any(not str(row.get("transcript_sha256", "")) for row in records):
         raise ValueError("matching causal transcript SHA is missing")
-    if any(len(balanced_ids[task]) == 0 for task in TASKS):
-        raise ValueError("one or more deterministic A/B subsets are empty")
+    for task in TASKS:
+        targets = task_targets(references, task)
+        counts = Counter(targets.values())
+        per_class = min(counts[0], counts[1])
+        selected = Counter(targets.get(key) for key in balanced_ids[task])
+        if not per_class or selected != {0: per_class, 1: per_class}:
+            raise ValueError(f"invalid A/B subset for {task}: expected {per_class} eligible samples per class")
 
     audit = {
         "passed": True,
@@ -249,8 +258,51 @@ def preflight_audit(
         "config": str(config.resolve()),
         "config_sha256": sha256_file(config),
     }
-    write_json(output_path, audit)
     return audit
+
+
+def prediction_metadata(record: dict[str, Any], ref: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "sample_id": str(record["sample_id"]),
+        "conversation_id": str(record["conversation_id"]),
+        "prediction_boundary_in_conversation_s": float(record["prediction_boundary_in_conversation_s"]),
+        "audio_window_start_s": float(record["audio_window_start_s"]),
+        "audio_window_end_s": float(record["audio_window_end_s"]),
+        "reference_label": str(ref["reference_label"]),
+        "source_kind": str(ref.get("source_kind", "")),
+    }
+
+
+def load_saved_predictions(
+    path: Path,
+    records: list[dict[str, Any]],
+    references: list[dict[str, Any]],
+    *,
+    allow_prefix: bool,
+) -> list[dict[str, Any]]:
+    """Reject stale rows before mixing cached five-way labels with current A/B targets."""
+    rows = read_jsonl(path)
+    if len(rows) > len(records) or (not allow_prefix and len(rows) != len(records)):
+        raise ValueError(f"saved prediction count {len(rows)} does not match {len(records)} inputs")
+    for row, record, ref in zip(rows, records, references):
+        sample_id = str(record["sample_id"])
+        expected = prediction_metadata(record, ref)
+        if record.get("audio_window_sha256"):
+            expected["audio_window_sha256"] = record["audio_window_sha256"]
+        for key, value in expected.items():
+            if row.get(key) != value:
+                raise ValueError(f"saved {key} mismatch for {sample_id}")
+        probs = row.get("probabilities")
+        if (
+            not isinstance(probs, dict)
+            or probs.keys() != set(FIVE_LABELS)
+            or not all(type(p) in (int, float) and 0 <= p <= 1 for p in probs.values())
+            or not math.isclose(sum(probs.values()), 1.0, abs_tol=1e-5)
+        ):
+            raise ValueError(f"invalid saved probabilities for {sample_id}")
+        if row.get("prediction_label") != max(FIVE_LABELS, key=probs.get):
+            raise ValueError(f"saved prediction_label disagrees with probabilities for {sample_id}")
+    return rows
 
 
 def load_model(espnet_source: Path, config: Path, checkpoint: Path, device: str):
@@ -291,21 +343,18 @@ def run_inference(
     batch_size: int,
     device: str,
     sample_rate: int,
-    resume: bool,
+    existing: list[dict[str, Any]],
+    audit: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    existing: list[dict[str, Any]] = []
-    if resume and output_path.is_file():
-        existing = read_jsonl(output_path)
-        expected_prefix = [str(row["sample_id"]) for row in records[: len(existing)]]
-        actual_prefix = [str(row["sample_id"]) for row in existing]
-        if actual_prefix != expected_prefix:
-            raise ValueError("resume predictions do not match the test-set prefix")
-    elif output_path.exists():
-        output_path.unlink()
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
     reference_by_id = {str(row["sample_id"]): row for row in references}
-    completed = len(existing)
+    initial_count = completed = len(existing)
+    needs_separator = False
+    if completed:
+        # A complete last JSON object may lack a trailing newline after an interrupted run.
+        with output_path.open("rb") as handle:
+            handle.seek(-1, 2)
+            needs_separator = handle.read(1) != b"\n"
     started_all = time.perf_counter()
     current_batch_size = max(1, int(batch_size))
     while completed < len(records):
@@ -341,24 +390,22 @@ def run_inference(
             continue
         elapsed = time.perf_counter() - started
         native_index = {label: index for index, label in enumerate(ESP_NATIVE_LABELS)}
-        with output_path.open("a", encoding="utf-8") as handle:
+        with output_path.open("a" if completed else "w", encoding="utf-8") as handle:
+            # Keep the previous model's audit until the first new batch is ready to write.
+            if completed == initial_count:
+                write_json(output_path.with_name("input_audit.json"), audit)
+            if needs_separator:
+                handle.write("\n")
+                needs_separator = False
             for row, digest, native_probs in zip(batch_records, audio_hashes, native_probabilities):
                 probs = {label: float(native_probs[native_index[label]]) for label in FIVE_LABELS}
                 prediction = max(probs, key=probs.get)
                 reference = reference_by_id[str(row["sample_id"])]
                 payload = {
-                    "sample_id": str(row["sample_id"]),
-                    "conversation_id": str(row["conversation_id"]),
-                    "prediction_boundary_in_conversation_s": float(
-                        row["prediction_boundary_in_conversation_s"]
-                    ),
-                    "audio_window_start_s": float(row["audio_window_start_s"]),
-                    "audio_window_end_s": float(row["audio_window_end_s"]),
+                    **prediction_metadata(row, reference),
                     "audio_window_sha256": digest,
-                    "reference_label": str(reference["reference_label"]),
                     "prediction_label": prediction,
                     "probabilities": probs,
-                    "source_kind": str(reference.get("source_kind", "")),
                 }
                 handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 existing.append(payload)
@@ -518,25 +565,27 @@ def main() -> None:
     references = read_jsonl(args.references)
     dataset_audit = json.loads(args.dataset_audit.read_text(encoding="utf-8"))
     balanced_ids = load_balanced_ids(args.qwen_predictions)
-    preflight_audit(
+    audit = preflight_audit(
         records=records,
         references=references,
         dataset_audit=dataset_audit,
         checkpoint=args.checkpoint,
         config=args.config,
         balanced_ids=balanced_ids,
-        output_path=args.output_dir / "input_audit.json",
     )
     prediction_path = args.output_dir / "test_predictions.jsonl"
-    if args.score_only:
-        if not prediction_path.is_file():
-            raise FileNotFoundError(f"score-only predictions not found: {prediction_path}")
-        predictions = read_jsonl(prediction_path)
-        if [str(row["sample_id"]) for row in predictions] != [
-            str(row["sample_id"]) for row in records
-        ]:
-            raise ValueError("score-only predictions do not exactly match selected inputs")
-    else:
+    audit_path = args.output_dir / "input_audit.json"
+    predictions = []
+    if args.score_only or (args.resume and prediction_path.is_file()):
+        predictions = load_saved_predictions(
+            prediction_path, records, references, allow_prefix=not args.score_only
+        )
+        if predictions and audit_path.is_file():
+            previous = json.loads(audit_path.read_text(encoding="utf-8"))
+            for key in ("checkpoint_sha256", "config_sha256"):
+                if previous.get(key) != audit[key]:
+                    raise ValueError(f"saved predictions have a different {key}")
+    if len(predictions) < len(records):
         model = load_model(args.espnet_source, args.config, args.checkpoint, args.device)
         predictions = run_inference(
             model=model,
@@ -546,8 +595,11 @@ def main() -> None:
             batch_size=args.batch_size,
             device=args.device,
             sample_rate=args.sample_rate,
-            resume=args.resume,
+            existing=predictions,
+            audit=audit,
         )
+    else:
+        write_json(audit_path, audit)
     result = evaluate(
         predictions=predictions,
         references=references,
