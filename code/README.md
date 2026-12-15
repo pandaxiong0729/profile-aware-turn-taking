@@ -27,10 +27,13 @@
 
 ## 当前测试
 
+- `tests/test_main_experiment_preflight.py`：用合成样本验证三种 profile 请求与参考标签的配对、因果时间边界、输入摘要和提示词模板。
 - `tests/test_qwen_shared_binary_adapter.py`：验证四任务目标、平衡抽样、profile margin、数值标准化和 adapter 前向结构。
 - `tests/test_espnet_talking_turns_metrics.py`：验证五类概率名称与 ROC-AUC 的对应关系。
 
 ## 安装与运行
+
+测试使用合成数据，在公开仓库中即可运行。`check` 和 `train` 还需要私有语料、特征缓存和结果文件。如果文件缺失，`check` 会列出所需路径并以状态码 1 退出，保留上一次完整审计的报告。
 
 在仓库根目录：
 
