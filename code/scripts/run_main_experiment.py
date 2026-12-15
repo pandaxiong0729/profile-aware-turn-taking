@@ -9,7 +9,9 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -32,6 +34,8 @@ PROFILE_ONLY_FIELDS = {
     "request_sha256",
 }
 EXPECTED_MODES = {"hidden", "given", "shuffled"}
+WINDOW_SECONDS = 30.0
+TARGET_FIELDS = {"reference_label", "candidate_label", "label_evidence", "paper_binary_targets"}
 
 
 def read_jsonl(path: Path):
@@ -39,6 +43,32 @@ def read_jsonl(path: Path):
         for line in handle:
             if line.strip():
                 yield json.loads(line)
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def input_hashes_match(row: dict[str, Any]) -> bool:
+    """Check the rendered inputs, including the part of the prompt outside the profile."""
+    prompt = row.get("prompt", "")
+    profile = row.get("profile_text", "")
+    transcript = row.get("transcript_prefix")
+    if not all(isinstance(value, str) for value in (prompt, profile, transcript)):
+        return False
+    if not profile or prompt.count(profile) != 1:
+        return False
+    template = prompt.replace(profile, "<PROFILE_CONDITION>", 1)
+    # The data builder stores a logical digest for windows without a waveform hash.
+    audio_hash = row.get("audio_window_sha256") or row.get("audio_logical_sha256")
+    return bool(
+        audio_hash
+        and row.get("audio_sha256") == audio_hash
+        and row.get("transcript_sha256") == text_digest(transcript)
+        and transcript in template
+        and row.get("profile_sha256") == text_digest(profile)
+        and row.get("prompt_template_sha256") == text_digest(template)
+    )
 
 
 def paired_input_audit() -> dict[str, Any]:
@@ -53,46 +83,71 @@ def paired_input_audit() -> dict[str, Any]:
         non_profile_differences: Counter[str] = Counter()
         target_leakage = 0
         future_transcript = 0
+        invalid_transcript = 0
+        invalid_windows = 0
+        hash_errors = 0
         conversations: set[str] = set()
-        labels = Counter(
-            str(row["reference_label"])
-            for row in read_jsonl(DATA_DIR / split / "reference_labels.jsonl")
-        )
-        for rows in grouped.values():
+        references = list(read_jsonl(DATA_DIR / split / "reference_labels.jsonl"))
+        labels = Counter(str(row["reference_label"]) for row in references)
+        by_id = {str(row["sample_id"]): row for row in references}
+        reference_errors = len(references) - len(by_id) + len(by_id.keys() ^ grouped.keys())
+        for sample_id, rows in grouped.items():
             modes = {str(row["profile_mode"]) for row in rows}
             if len(rows) != 3 or modes != EXPECTED_MODES:
                 mode_errors += 1
                 continue
             baseline = rows[0]
             conversations.add(str(baseline["conversation_id"]))
+            ref = by_id.get(sample_id)
+            if ref is not None and (
+                ref["conversation_id"] != baseline["conversation_id"]
+                or not math.isclose(
+                    float(ref["prediction_boundary_in_conversation_s"]),
+                    float(baseline["decision_time_in_conversation_s"]),
+                    rel_tol=0, abs_tol=1e-6,
+                )
+            ):
+                reference_errors += 1
             for row in rows[1:]:
-                for key in baseline:
-                    if key in PROFILE_ONLY_FIELDS:
-                        continue
-                    if row.get(key) != baseline.get(key):
+                for key in (baseline.keys() | row.keys()) - PROFILE_ONLY_FIELDS:
+                    if key not in baseline or key not in row or row[key] != baseline[key]:
                         non_profile_differences[key] += 1
             for row in rows:
                 prompt_lower = str(row.get("prompt", "")).lower()
                 target_leakage += int(
-                    any(key in row for key in ("reference_label", "candidate_label", "label_evidence"))
-                    or "reference_label" in prompt_lower
-                    or "candidate_label" in prompt_lower
+                    any(key in row or key in prompt_lower for key in TARGET_FIELDS)
                 )
+                hash_errors += int(not input_hashes_match(row))
                 boundary = float(row["decision_time_in_conversation_s"])
+                start = float(row["audio_window_start_s"])
+                end = float(row["audio_window_end_s"])
+                if not (abs(end - boundary) <= 1e-6 and abs(end - start - WINDOW_SECONDS) <= 1e-6):
+                    invalid_windows += 1
+                # Transcript timestamps are relative to the audio window.
                 for unit in row.get("transcript_units", []):
-                    if float(unit["end_s"]) > 30.0 + 1e-6:
+                    left, right = float(unit["start_s"]), float(unit["end_s"])
+                    if not (0 <= left <= right and math.isfinite(right)):
+                        invalid_transcript += 1
+                    elif right > WINDOW_SECONDS + 1e-6:
                         future_transcript += 1
-        passed = not mode_errors and not non_profile_differences and not target_leakage and not future_transcript
+        errors = {
+            "reference_errors": reference_errors,
+            "mode_group_errors": mode_errors,
+            "non_profile_difference_fields": dict(non_profile_differences),
+            "target_leakage_rows": target_leakage,
+            "future_transcript_units": future_transcript,
+            "invalid_transcript_units": invalid_transcript,
+            "invalid_audio_windows": invalid_windows,
+            "input_hash_errors": hash_errors,
+        }
+        passed = bool(grouped) and not any(errors.values())
         all_passed &= passed
         split_conversations[split] = conversations
         report["splits"][split] = {
             "passed": passed,
             "samples": len(grouped),
             "class_counts": dict(labels),
-            "mode_group_errors": mode_errors,
-            "non_profile_difference_fields": dict(non_profile_differences),
-            "target_leakage_rows": target_leakage,
-            "future_transcript_units": future_transcript,
+            **errors,
             "conversations": sorted(conversations),
         }
     overlap = {
@@ -108,6 +163,10 @@ def paired_input_audit() -> dict[str, Any]:
 def required_files() -> list[Path]:
     paths = [
         DATA_DIR / "summary.json",
+        REPO_ROOT / "data/processed/sbcsae_turn_events_v3/ipus.jsonl",
+        REPO_ROOT / "data/processed/sbcsae_turn_events_v3/event_candidates.jsonl",
+        REPO_ROOT / "data/processed/sbcsae_vad_fiveclass_v2/summary.json",
+        REPO_ROOT / "data/processed/sbcsae_vad_fiveclass_v2/verification.json",
         PROFILE_VIEW_DIR / "metadata.json",
         CANONICAL_RESULT_DIR / "summary.json",
         CANONICAL_RESULT_DIR / "aggregate.csv",
@@ -126,7 +185,11 @@ def required_files() -> list[Path]:
 
 
 def check() -> None:
-    missing = [str(path.relative_to(REPO_ROOT)) for path in required_files() if not path.exists()]
+    missing = [str(path.relative_to(REPO_ROOT)) for path in required_files() if not path.is_file()]
+    if missing:
+        # A public checkout lacks the private corpus. Keep the last complete audit intact.
+        print(json.dumps({"passed": False, "missing_files": missing}, ensure_ascii=False, indent=2))
+        raise SystemExit(1)
     paired = paired_input_audit()
     audit_command = [
         sys.executable,
@@ -134,7 +197,7 @@ def check() -> None:
     ]
     labels_completed = subprocess.run(audit_command, cwd=REPO_ROOT, check=False).returncode == 0
     result = {
-        "passed": not missing and paired["passed"] and labels_completed,
+        "passed": paired["passed"] and labels_completed,
         "missing_files": missing,
         "paired_input_audit": paired,
         "fiveclass_label_audit_passed": labels_completed,
