@@ -40,6 +40,19 @@ def save_rows(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
+def save_audit(args, include_rate=True):
+    audit = {
+        "passed": True,
+        "checkpoint_sha256": MODULE.sha256_file(args.checkpoint),
+        "config_sha256": MODULE.sha256_file(args.config),
+    }
+    if include_rate:
+        audit["sample_rate"] = args.sample_rate
+    path = args.output_dir / "input_audit.json"
+    path.write_text(json.dumps(audit), encoding="utf-8")
+    return path
+
+
 @pytest.fixture
 def run_files(tmp_path, monkeypatch):
     """A complete five-class scoring fixture, with one A/B pair per task."""
@@ -98,6 +111,8 @@ def run_files(tmp_path, monkeypatch):
 def test_score_only_uses_complete_aligned_rows_without_loading_a_model(run_files):
     MODULE.main()
     metrics = json.loads((run_files.output_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert not (run_files.output_dir / "input_audit.json").exists()
+    assert metrics["prediction_provenance"]["verified"] is False
     assert metrics["five_way"]["accuracy"] == 1.0
     for task in MODULE.TASKS:
         assert metrics["binary"][task]["paper_balanced_samples"] == 2
@@ -154,6 +169,7 @@ def test_invalid_paper_subsets_are_rejected_before_scoring(run_files, edit):
 
 
 def test_resume_appends_only_missing_rows_even_without_final_newline(run_files, monkeypatch):
+    save_audit(run_files)
     path = run_files.output_dir / "test_predictions.jsonl"
     rows = MODULE.read_jsonl(path)
     path.write_text("\n".join(json.dumps(row) for row in rows[:-1]), encoding="utf-8")
@@ -176,12 +192,13 @@ def test_resume_appends_only_missing_rows_even_without_final_newline(run_files, 
     assert saved[:-1] == rows[:-1]
     assert saved[-1]["prediction_label"] == "NA"
     assert saved[-1]["audio_window_sha256"] == MODULE.sha256_audio(audio)
+    audit = json.loads((run_files.output_dir / "input_audit.json").read_text(encoding="utf-8"))
+    assert audit["sample_rate"] == run_files.sample_rate
 
 
 @pytest.mark.parametrize("key", ["checkpoint", "config"])
 def test_changed_model_preserves_original_audit(run_files, key):
-    MODULE.main()
-    audit_path = run_files.output_dir / "input_audit.json"
+    audit_path = save_audit(run_files)
     audit = audit_path.read_bytes()
     getattr(run_files, key).write_bytes(b"changed")
     with pytest.raises(ValueError, match=f"{key}_sha256"):
@@ -205,7 +222,7 @@ def test_completed_resume_skips_model_load(run_files):
 
 
 def test_new_run_model_load_failure_preserves_previous_prediction_audit(run_files, monkeypatch):
-    MODULE.main()
+    save_audit(run_files)
     old_paths = [run_files.output_dir / name for name in ("test_predictions.jsonl", "input_audit.json")]
     original = [path.read_bytes() for path in old_paths]
     run_files.score_only = False
@@ -218,3 +235,66 @@ def test_new_run_model_load_failure_preserves_previous_prediction_audit(run_file
     with pytest.raises(RuntimeError, match="model unavailable"):
         MODULE.main()
     assert [path.read_bytes() for path in old_paths] == original
+
+
+def test_legacy_audit_can_be_scored_without_recording_an_assumed_rate(run_files):
+    path = save_audit(run_files, include_rate=False)
+    original = path.read_bytes()
+    MODULE.main()
+    assert path.read_bytes() == original
+    metrics = json.loads((run_files.output_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["prediction_provenance"]["verified"] is False
+    assert "sample_rate" in metrics["prediction_provenance"]["missing"]
+
+
+@pytest.mark.parametrize("with_legacy_audit", [False, True])
+def test_resume_requires_verifiable_model_and_sample_rate(run_files, with_legacy_audit):
+    path = run_files.output_dir / "test_predictions.jsonl"
+    save_rows(path, MODULE.read_jsonl(path)[:1])
+    original = path.read_bytes()
+    if with_legacy_audit:
+        save_audit(run_files, include_rate=False)
+    run_files.score_only = False
+    run_files.resume = True
+    with pytest.raises(ValueError, match="unverified"):
+        MODULE.main()
+    assert path.read_bytes() == original
+
+
+def test_changed_sample_rate_is_rejected(run_files):
+    save_audit(run_files)
+    run_files.sample_rate = 8000
+    with pytest.raises(ValueError, match="sample_rate"):
+        MODULE.main()
+
+
+def test_missing_cached_window_hash_cannot_confirm_audio_identity(run_files):
+    save_audit(run_files)
+    path = run_files.output_dir / "test_predictions.jsonl"
+    rows = MODULE.read_jsonl(path)
+    del rows[0]["audio_window_sha256"]
+    save_rows(path, rows)
+    with pytest.raises(ValueError, match="audio_window_sha256"):
+        MODULE.main()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_verify_saved_audio_when_input_manifest_omits_window_hash(run_files, monkeypatch, changed):
+    save_audit(run_files)
+    records = MODULE.read_jsonl(run_files.selected_inputs)
+    records[0]["audio_window_sha256"] = ""
+    save_rows(run_files.selected_inputs, records)
+    audio = np.zeros(30 * run_files.sample_rate, dtype=np.float32)
+    path = run_files.output_dir / "test_predictions.jsonl"
+    rows = MODULE.read_jsonl(path)
+    rows[0]["audio_window_sha256"] = MODULE.sha256_audio(audio)
+    save_rows(path, rows)
+    monkeypatch.setattr(MODULE, "read_wav_window_robust_mix", lambda *a, **k: audio)
+    if changed:
+        audio[0] = 1.0
+        with pytest.raises(ValueError, match="audio_window_sha256"):
+            MODULE.main()
+    else:
+        MODULE.main()
+        metrics = json.loads((run_files.output_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert metrics["prediction_provenance"]["verified"] is True

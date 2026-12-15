@@ -166,7 +166,10 @@ def preflight_audit(
     checkpoint: Path,
     config: Path,
     balanced_ids: dict[str, set[str]],
+    sample_rate: int,
 ) -> dict[str, Any]:
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
     ids = [str(row["sample_id"]) for row in records]
     reference_ids = [str(row["sample_id"]) for row in references]
     if ids != reference_ids:
@@ -223,6 +226,7 @@ def preflight_audit(
     audit = {
         "passed": True,
         "samples": len(records),
+        "sample_rate": sample_rate,
         "class_counts": dict(class_counts),
         "causal_audio": {
             "all_windows_end_at_prediction_boundary": True,
@@ -273,12 +277,41 @@ def prediction_metadata(record: dict[str, Any], ref: dict[str, Any]) -> dict[str
     }
 
 
+def load_audio_window(record: dict[str, Any], sample_rate: int) -> np.ndarray:
+    audio = read_wav_window_robust_mix(
+        resolve_audio_path(record),
+        float(record["audio_window_start_s"]),
+        float(record["audio_window_end_s"]),
+        target_rate=sample_rate,
+    )
+    if audio.shape != (30 * sample_rate,):
+        raise ValueError(f"unexpected audio shape for {record['sample_id']}: {audio.shape}")
+    return audio
+
+
+def check_prediction_provenance(path: Path, audit: dict[str, Any]) -> list[str]:
+    """Report missing evidence separately from a confirmed model or sample-rate mismatch."""
+    if not path.is_file():
+        return [path.name]
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if previous.get("passed") is not True:
+        raise ValueError("saved input audit did not pass")
+    missing = []
+    for key in ("checkpoint_sha256", "config_sha256", "sample_rate"):
+        if not previous.get(key):
+            missing.append(key)
+        elif previous[key] != audit[key]:
+            raise ValueError(f"saved predictions have a different {key}")
+    return missing
+
+
 def load_saved_predictions(
     path: Path,
     records: list[dict[str, Any]],
     references: list[dict[str, Any]],
     *,
     allow_prefix: bool,
+    sample_rate: int,
 ) -> list[dict[str, Any]]:
     """Reject stale rows before mixing cached five-way labels with current A/B targets."""
     rows = read_jsonl(path)
@@ -287,8 +320,10 @@ def load_saved_predictions(
     for row, record, ref in zip(rows, records, references):
         sample_id = str(record["sample_id"])
         expected = prediction_metadata(record, ref)
-        if record.get("audio_window_sha256"):
-            expected["audio_window_sha256"] = record["audio_window_sha256"]
+        # Some input manifests only hashed a subset of the actual waveforms.
+        expected["audio_window_sha256"] = record.get("audio_window_sha256") or sha256_audio(
+            load_audio_window(record, sample_rate)
+        )
         for key, value in expected.items():
             if row.get(key) != value:
                 raise ValueError(f"saved {key} mismatch for {sample_id}")
@@ -362,15 +397,7 @@ def run_inference(
         audios = []
         audio_hashes = []
         for row in batch_records:
-            audio = read_wav_window_robust_mix(
-                resolve_audio_path(row),
-                float(row["audio_window_start_s"]),
-                float(row["audio_window_end_s"]),
-                target_rate=sample_rate,
-            )
-            expected_samples = int(round(30.0 * sample_rate))
-            if audio.shape != (expected_samples,):
-                raise ValueError(f"unexpected audio shape for {row['sample_id']}: {audio.shape}")
+            audio = load_audio_window(row, sample_rate)
             digest = sha256_audio(audio)
             expected_digest = str(row.get("audio_window_sha256", ""))
             if expected_digest and digest != expected_digest:
@@ -521,6 +548,7 @@ def evaluate(
     references: list[dict[str, Any]],
     balanced_ids: dict[str, set[str]],
     output_dir: Path,
+    missing_provenance: list[str],
 ) -> dict[str, Any]:
     y_true = [str(row["reference_label"]) for row in predictions]
     y_pred = [str(row["prediction_label"]) for row in predictions]
@@ -544,7 +572,11 @@ def evaluate(
         "confusion_matrix": confusion_matrix(y_true, y_pred, labels=list(FIVE_LABELS)).tolist(),
     }
     binary, binary_rows = binary_metrics(predictions, references, balanced_ids)
-    result = {"five_way": five_way, "binary": binary}
+    result = {
+        "five_way": five_way,
+        "binary": binary,
+        "prediction_provenance": {"verified": not missing_provenance, "missing": missing_provenance},
+    }
     write_json(output_dir / "metrics.json", result)
     with (output_dir / "binary_predictions.csv").open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(binary_rows[0]))
@@ -572,20 +604,22 @@ def main() -> None:
         checkpoint=args.checkpoint,
         config=args.config,
         balanced_ids=balanced_ids,
+        sample_rate=args.sample_rate,
     )
     prediction_path = args.output_dir / "test_predictions.jsonl"
     audit_path = args.output_dir / "input_audit.json"
     predictions = []
+    missing_provenance = []
     if args.score_only or (args.resume and prediction_path.is_file()):
         predictions = load_saved_predictions(
-            prediction_path, records, references, allow_prefix=not args.score_only
+            prediction_path, records, references, allow_prefix=not args.score_only,
+            sample_rate=args.sample_rate,
         )
-        if predictions and audit_path.is_file():
-            previous = json.loads(audit_path.read_text(encoding="utf-8"))
-            for key in ("checkpoint_sha256", "config_sha256"):
-                if previous.get(key) != audit[key]:
-                    raise ValueError(f"saved predictions have a different {key}")
+        if predictions:
+            missing_provenance = check_prediction_provenance(audit_path, audit)
     if len(predictions) < len(records):
+        if missing_provenance:
+            raise ValueError(f"cannot resume unverified predictions: missing {missing_provenance}")
         model = load_model(args.espnet_source, args.config, args.checkpoint, args.device)
         predictions = run_inference(
             model=model,
@@ -598,13 +632,13 @@ def main() -> None:
             existing=predictions,
             audit=audit,
         )
-    else:
-        write_json(audit_path, audit)
+    # Scoring alone cannot establish how an earlier prediction file was produced.
     result = evaluate(
         predictions=predictions,
         references=references,
         balanced_ids=balanced_ids,
         output_dir=args.output_dir,
+        missing_provenance=missing_provenance,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
